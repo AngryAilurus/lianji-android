@@ -22,10 +22,10 @@ import java.util.function.Consumer;
 public class MainActivity extends Activity {
     static final int BG=Color.rgb(229,231,235),INK=Color.rgb(24,35,53),MUTED=Color.rgb(100,113,132),GREEN=Color.rgb(38,86,216),PALE=Color.rgb(226,234,252),LINE=Color.rgb(213,221,232),WHITE=Color.WHITE,SURFACE=Color.rgb(255,255,255);
     private static final DateTimeFormatter WORKOUT_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.ROOT);
-    private static final int CURRENT_PLAN_WEEK = -2;
-    private static final int ALL_PLAN_WEEKS = -1;
+    private static final String ALL_PLAN_WEEKS = "all";
     Store store;PlannerUi planner;AppUpdates updates;LinearLayout shell,content,nav;ScrollView scroll;TextView timerView;String page="训练";int currentId=-1;boolean historyMode=false;
-    int planWeek = CURRENT_PLAN_WEEK;
+    private String planWeekDate;
+    private LocalDate planRenderedOn;
     private PlanEditorUi planEditor;
     private String planEditorToken;
     final Handler handler=new Handler();long timerEnd=0;String exportText="";Dialog setDialog,completionDialog;
@@ -51,10 +51,15 @@ public class MainActivity extends Activity {
             handler.postDelayed(this, 500);
         }
     };
-    @Override public void onCreate(Bundle state){super.onCreate(state);try{store=new Store(this);store.seed();planner=new PlannerUi(this);timerEnd=getPreferences(0).getLong("timerEnd",0);if(getIntent().hasExtra("timerSession"))currentId=getIntent().getIntExtra("timerSession",-1);if(state!=null){page=state.getString("page","训练");currentId=state.getInt("session",-1);planWeek=state.getInt("planWeek",CURRENT_PLAN_WEEK);restorePlanEditor(state);}build();handler.post(tick);updates=new AppUpdates(this);updates.automatic();}catch(Exception e){new AlertDialog.Builder(this).setTitle("暂时无法打开记录").setMessage("为保护数据，未重置任何记录。\n"+e.getMessage()).setPositiveButton("关闭",(d,w)->finish()).setCancelable(false).show();}}
-    @Override protected void onSaveInstanceState(Bundle state){super.onSaveInstanceState(state);state.putString("page",page);state.putInt("session",currentId);state.putInt("planWeek",planWeek);savePlanEditorState(state);}
+    @Override public void onCreate(Bundle state){super.onCreate(state);try{store=new Store(this);store.seed();planner=new PlannerUi(this);timerEnd=getPreferences(0).getLong("timerEnd",0);if(getIntent().hasExtra("timerSession"))currentId=getIntent().getIntExtra("timerSession",-1);if(state!=null){page=state.getString("page","训练");currentId=state.getInt("session",-1);planWeekDate=state.getString("planWeekDate");restorePlanEditor(state);}build();handler.post(tick);updates=new AppUpdates(this);updates.automatic();}catch(Exception e){new AlertDialog.Builder(this).setTitle("暂时无法打开记录").setMessage("为保护数据，未重置任何记录。\n"+e.getMessage()).setPositiveButton("关闭",(d,w)->finish()).setCancelable(false).show();}}
+    @Override protected void onSaveInstanceState(Bundle state){super.onSaveInstanceState(state);state.putString("page",page);state.putInt("session",currentId);state.putString("planWeekDate",planWeekDate);savePlanEditorState(state);}
     @Override protected void onDestroy(){handler.removeCallbacks(tick);if(updates!=null)updates.close();if(setDialog!=null)setDialog.dismiss();if(completionDialog!=null)completionDialog.dismiss();if(planner!=null)planner.close();if(store!=null)store.close();super.onDestroy();}
-    @Override protected void onResume(){super.onResume();if(updates!=null)updates.resume();}
+    @Override protected void onResume(){
+        super.onResume();
+        if(updates!=null)updates.resume();
+        if ("计划".equals(page) && currentId < 0 && planEditor == null && planWeekDate == null
+                && planRenderedOn != null && !planRenderedOn.equals(LocalDate.now())) build();
+    }
     int dp(float n){return (int)(n*getResources().getDisplayMetrics().density+.5f);}
     GradientDrawable bg(int color,int radius){GradientDrawable g=new GradientDrawable();g.setColor(color);g.setCornerRadius(dp(radius));return g;}
     TextView text(String value,int size,int color,boolean bold){TextView v=new TextView(this);v.setText(value);v.setTextSize(size);v.setTextColor(color);v.setFontFeatureSettings("tnum");if(bold)v.setTypeface(android.graphics.Typeface.create("sans-serif-medium",0));v.setLineSpacing(dp(3),1f);return v;}
@@ -169,7 +174,7 @@ public class MainActivity extends Activity {
         if (selected) tab.setBackground(bg(PALE, 13));
         tab.setSelected(selected);
         tab.setOnClickListener(v -> {
-            if (item.equals("计划")) planWeek = CURRENT_PLAN_WEEK;
+            if (item.equals("计划")) planWeekDate = null;
             page = item;
             currentId = -1;
             build();
@@ -373,6 +378,14 @@ public class MainActivity extends Activity {
         if (!note.isEmpty()) details.add(note);
         return TextUtils.join(" · ", details);
     }
+    void showImportedPlan(List<JSONObject> imported) {
+        LocalDate monday = new PlanWeeks(imported).currentOrNext(LocalDate.now());
+        planWeekDate = monday == null ? null : monday.toString();
+        page = "计划";
+        currentId = -1;
+        build();
+    }
+
     void plan(){
         add(content, titleRow("训练计划", 28,
             iconButton(R.drawable.ic_import, "导入 Excel", GREEN, Color.TRANSPARENT, v -> planner.pickExcel()),
@@ -380,48 +393,64 @@ public class MainActivity extends Activity {
             iconButton(R.drawable.ic_add, "新建训练", planner::createSession)));
         gap(content, 16);
         List<JSONObject> sessions = store.list("session");
-        int maxWeek = 12;
-        for (JSONObject session : sessions) maxWeek = Math.min(52, Math.max(maxWeek, session.optInt("week")));
+        PlanWeeks schedule = new PlanWeeks(sessions);
+        planRenderedOn = LocalDate.now();
+        if (schedule.byMonday.isEmpty()) {
+            add(content, text("暂无训练计划", 14, MUTED, false));
+            return;
+        }
+        boolean all = ALL_PLAN_WEEKS.equals(planWeekDate);
+        LocalDate reference = all || planWeekDate == null ? planRenderedOn : LocalDate.parse(planWeekDate);
+        LocalDate monday = schedule.currentOrNext(reference);
         HorizontalScrollView tabs = new HorizontalScrollView(this);
         tabs.setHorizontalScrollBarEnabled(false);
         LinearLayout weeks = horizontal();
-        addPlanWeekTab(weeks, "本周", CURRENT_PLAN_WEEK);
-        addPlanWeekTab(weeks, "全部", ALL_PLAN_WEEKS);
-        for (int week = 1; week <= maxWeek; week++) addPlanWeekTab(weeks, "第" + week + "周", week);
+        addPlanWeekTab(weeks, "全部", ALL_PLAN_WEEKS, all);
+        View selectedTab = null;
+        for (Map.Entry<LocalDate, List<JSONObject>> entry : schedule.byMonday.entrySet()) {
+            LocalDate start = entry.getKey();
+            boolean selected = !all && start.equals(monday);
+            String label = PlanWeeks.label(entry.getValue());
+            View tab = addPlanWeekTab(weeks, label, start.toString(), selected);
+            tab.setContentDescription(label + "，" + weekDateRange(start));
+            if (selected) selectedTab = tab;
+        }
         tabs.addView(weeks);
         add(content, tabs);
-        int selectedIndex = planWeek == CURRENT_PLAN_WEEK ? 0 : planWeek == ALL_PLAN_WEEKS ? 1 : planWeek + 1;
-        View selectedTab = weeks.getChildAt(selectedIndex);
-        if (selectedIndex > 0 && selectedTab != null) {
-            tabs.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
-                @Override public void onLayoutChange(View view, int left, int top, int right, int bottom,
-                        int oldLeft, int oldTop, int oldRight, int oldBottom) {
-                    tabs.removeOnLayoutChangeListener(this);
-                    tabs.scrollTo(selectedTab.getLeft() - dp(7), 0);
-                }
-            });
+        if (selectedTab != null) {
+            View target = selectedTab;
+            tabs.post(() -> tabs.scrollTo(target.getLeft() - (tabs.getWidth() - target.getWidth()) / 2, 0));
         }
-        gap(content, 18);
-        List<JSONObject> visible = planWeek == CURRENT_PLAN_WEEK
-            ? PlanOps.sessionsInWeek(sessions, LocalDate.now()) : sessions;
-        int count = 0;
+        if (!all) {
+            gap(content, 10);
+            String range = weekDateRange(monday);
+            LocalDate thisMonday = PlanWeeks.monday(planRenderedOn);
+            if (monday.isAfter(thisMonday) && planWeekDate == null) range = "下个训练周 · " + range;
+            if (monday.isBefore(thisMonday) && planWeekDate == null) range = "最近训练周 · " + range;
+            add(content, text(range, 13, MUTED, false));
+        }
+        gap(content, 14);
+        List<JSONObject> visible = all ? sessions : schedule.byMonday.get(monday);
         for (JSONObject session : visible) {
-            if (session.optBoolean("archived") || (planWeek >= 0 && session.optInt("week") != planWeek)) continue;
-            sessionCard(content, session, true);
-            count++;
+            if (!session.optBoolean("archived")) sessionCard(content, session, true);
         }
-        if(count==0)add(content,text(planWeek == CURRENT_PLAN_WEEK
-            ? "本周暂无训练" : "暂无训练",14,MUTED,false));
     }
-    void addPlanWeekTab(LinearLayout weeks, String label, int week) {
-        TextView button = action(label, week == planWeek, () -> {
-            planWeek = week;
+    private String weekDateRange(LocalDate monday) {
+        LocalDate sunday = monday.plusDays(6);
+        DateTimeFormatter dated = DateTimeFormatter.ofPattern("yyyy年M月d日", Locale.ROOT);
+        DateTimeFormatter shortDate = DateTimeFormatter.ofPattern("M月d日", Locale.ROOT);
+        return monday.format(dated) + " – " + sunday.format(sunday.getYear() == monday.getYear() ? shortDate : dated);
+    }
+    private View addPlanWeekTab(LinearLayout weeks, String label, String date, boolean selected) {
+        TextView button = action(label, selected, () -> {
+            planWeekDate = date;
             build();
         });
-        button.setSelected(week == planWeek);
+        button.setSelected(selected);
         LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-2, -2);
         if (weeks.getChildCount() > 0) layout.leftMargin = dp(7);
         weeks.addView(button, layout);
+        return button;
     }
     void history(){
         add(content, titleRow("训练记录", 28));
@@ -444,7 +473,7 @@ public class MainActivity extends Activity {
     }
     void showWorkout(JSONObject x){
         int week = x.optInt("week");
-        String phase = week == 1 ? "恢复期" : week == 0 ? "未分周" : "第" + week + "周";
+        String phase = week > 0 ? "第" + week + "周" : "未分周";
         add(content, text(dateLabel(s(x, "date")) + " · " + phase, 13, MUTED, false));
         int id = x.optInt("id");
         if (x.optLong(PlanOps.STARTED_AT) > 0) {

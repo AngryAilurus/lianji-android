@@ -11,20 +11,6 @@ public final class PlanOps {
     static final String ENDED_AT = "endedAt";
 
     private PlanOps(){}
-    static List<JSONObject> sessionsInWeek(List<JSONObject> sessions, LocalDate date) {
-        LocalDate monday = date.with(DayOfWeek.MONDAY);
-        String start = monday.toString();
-        String end = monday.plusDays(7).toString();
-        List<JSONObject> result = new ArrayList<>();
-        for (JSONObject session : sessions) {
-            String plannedDate = s(session, "date");
-            if (!session.optBoolean("archived") && plannedDate.compareTo(start) >= 0 && plannedDate.compareTo(end) < 0) {
-                result.add(session);
-            }
-        }
-        return result;
-    }
-
     static String s(JSONObject o,String key){return Store.str(o,key);}
     public static JSONObject blankSet()throws JSONException{return new JSONObject().put("weight","").put("quantity","").put("rir","").put("done",false);}
     public static boolean recorded(JSONObject set){return set.optBoolean("done")||!s(set,"weight").isEmpty()||!s(set,"quantity").isEmpty()||!s(set,"rir").isEmpty();}
@@ -127,40 +113,153 @@ public final class PlanOps {
     public static String key(JSONObject session){return s(session,"date")+"\n"+s(session,"name");}
     /** Build a complete preview in memory. Nothing is written before confirmation. */
     public static final class ImportBatch {
-        public final List<JSONObject> sessions=new ArrayList<>();public int added,updated,exercises,filled,conflicts,recordedSessions;
+        public final List<JSONObject> sessions = new ArrayList<>();
+        public int added, updated, archived, unchanged, protectedSessions, exercises, filled, conflicts;
+        public String firstDate, endDate;
     }
-    public static ImportBatch prepare(Store store,List<JSONObject> incoming,boolean includeActual)throws Exception{
-        ImportBatch batch=new ImportBatch();Map<String,JSONObject> existing=new HashMap<>();int nextId=1000;
-        for(JSONObject session:store.list("session")){nextId=Math.max(nextId,session.optInt("id")+1);if(!session.optBoolean("archived")){
-            if(existing.containsKey(key(session)))throw new Exception("本机有同日期同名训练，请先修改名称以明确导入目标："+s(session,"date")+" "+s(session,"name"));existing.put(key(session),session);
-        }}
-        Set<String> seen=new HashSet<>();
-        for(JSONObject imported:incoming){
-            if(!seen.add(key(imported)))throw new Exception("导入数据包含重复训练日，请检查表格");
-            JSONObject before=existing.get(key(imported));JSONObject target=before==null?new JSONObject().put("id",nextId++).put("date",s(imported,"date")).put("name",s(imported,"name")).put("week",imported.optInt("week",0)).put("exercises",new JSONArray()).put("swim",new JSONObject()):Store.cloneJson(before);
-            if(before==null)batch.added++;else batch.updated++;
-            if(before!=null){JSONArray old=before.getJSONArray("exercises");boolean history=false;for(int i=0;i<old.length();i++)history|=hasActual(old.getJSONObject(i));if(history)batch.recordedSessions++;}
-            target.put("week",imported.optInt("week",target.optInt("week",0)));
-            JSONObject swim=target.optJSONObject("swim");if(swim==null)swim=new JSONObject();JSONObject inSwim=imported.optJSONObject("swim");if(inSwim!=null&&!s(inSwim,"planned").isEmpty())swim.put("planned",s(inSwim,"planned"));target.put("swim",swim);
-            JSONArray incomingEs=imported.getJSONArray("exercises");Map<String,Integer> occurrence=new HashMap<>();Set<String> usedIds=new HashSet<>();
-            for(int i=0;i<incomingEs.length();i++){
-                JSONObject in=incomingEs.getJSONObject(i);validateExercise(in);batch.exercises++;JSONArray es=target.getJSONArray("exercises");String name=s(in,"name");int ordinal=occurrence.getOrDefault(name,0);occurrence.put(name,ordinal+1);int index=-1,seenName=0;
-                // Stable IDs are accepted only inside an already matched date + training name.
-                String sourceId=s(in,"sourceExerciseId");if(!sourceId.isEmpty())for(int j=0;j<es.length();j++)if(!es.getJSONObject(j).optBoolean("archived")&&s(es.getJSONObject(j),"id").equals(sourceId)&&!usedIds.contains(sourceId)){index=j;break;}
-                if(index<0)for(int j=0;j<es.length();j++){JSONObject e=es.getJSONObject(j);if(!e.optBoolean("archived")&&s(e,"name").equals(name)){if(seenName++==ordinal&&!usedIds.contains(s(e,"id"))){index=j;break;}}}
-                JSONObject dest;
-                if(index<0){dest=newExercise(in);es.put(dest);}else{
-                    edit(target,index,in);dest=target.getJSONArray("exercises").getJSONObject(index);if(dest.optBoolean("archived"))throw new Exception("动作匹配异常");
+
+    public static ImportBatch prepare(Store store, List<JSONObject> incoming, boolean includeActual) throws Exception {
+        return prepare(store, incoming, includeActual, false);
+    }
+
+    public static ImportBatch prepare(Store store, List<JSONObject> incoming, boolean includeActual,
+            boolean replace) throws Exception {
+        ImportBatch batch = new ImportBatch();
+        if (incoming.isEmpty()) return batch;
+        Set<String> incomingKeys = new HashSet<>();
+        LocalDate first = null, last = null;
+        for (JSONObject plan : incoming) {
+            LocalDate date = LocalDate.parse(plan.getString("date"));
+            if (first == null || date.isBefore(first)) first = date;
+            if (last == null || date.isAfter(last)) last = date;
+            if (!incomingKeys.add(key(plan))) throw new Exception("导入数据包含重复训练日，请检查表格");
+        }
+        batch.firstDate = first.toString();
+        batch.endDate = last.with(DayOfWeek.SUNDAY).toString();
+        String firstMonday = first.with(DayOfWeek.MONDAY).toString();
+
+        Map<String, JSONObject> matches = new HashMap<>();
+        int nextId = 1000;
+        for (JSONObject local : store.list("session")) {
+            nextId = Math.max(nextId, local.getInt("id") + 1);
+            if (local.optBoolean("archived")) continue;
+            String date = local.getString("date");
+            if (incomingKeys.contains(key(local))) {
+                if (matches.put(key(local), local) != null) {
+                    throw new Exception("本机有同日期同名训练，请先修改名称以明确导入目标：" + date + " " + s(local, "name"));
                 }
-                usedIds.add(s(dest,"id"));
-                if(includeActual&&in.optJSONArray("actual")!=null){JSONArray source=in.getJSONArray("actual"),actual=dest.getJSONArray("actual");for(int j=0;j<source.length();j++){
-                    JSONObject from=source.getJSONObject(j);if(!recorded(from))continue;while(actual.length()<=j)actual.put(blankSet());JSONObject to=actual.getJSONObject(j);
-                    for(String field:new String[]{"weight","quantity","rir"}){String value=s(from,field),local=s(to,field);if(!value.isEmpty()){if(local.isEmpty()){to.put(field,value);batch.filled++;}else if(!local.equals(value))batch.conflicts++;}}
-                    if(!s(to,"quantity").isEmpty()&&from.optBoolean("done"))to.put("done",true);
-                }}
+            } else if (replace && date.compareTo(batch.endDate) <= 0
+                    && (date.compareTo(first.toString()) >= 0
+                        || (date.compareTo(firstMonday) >= 0 && !hasRecords(local) && local.optLong(ENDED_AT) == 0))) {
+                if (date.compareTo(batch.firstDate) < 0) batch.firstDate = firstMonday;
+                // list() returns detached objects. The archive, history and checkpoint commit together.
+                batch.sessions.add(local.put("archived", true));
+                batch.archived++;
             }
-            target.put("updatedAt",System.currentTimeMillis());batch.sessions.add(target);
+        }
+
+        for (JSONObject plan : incoming) {
+            JSONObject before = matches.get(key(plan));
+            JSONObject target = before == null
+                ? new JSONObject().put("id", nextId++).put("date", plan.getString("date"))
+                    .put("name", plan.getString("name")).put("exercises", new JSONArray()).put("swim", new JSONObject())
+                : Store.cloneJson(before);
+            boolean protect = replace && before != null && (hasRecords(before) || before.optLong(ENDED_AT) > 0);
+            if (protect) {
+                batch.protectedSessions++;
+            } else {
+                target.put("week", plan.optInt("week", target.optInt("week", 0)));
+                JSONObject swim = target.optJSONObject("swim");
+                if (swim == null) swim = new JSONObject();
+                String planned = s(plan.optJSONObject("swim"), "planned");
+                if (replace || !planned.isEmpty()) swim.put("planned", planned);
+                target.put("swim", swim);
+            }
+            JSONArray rows = plan.getJSONArray("exercises");
+            Set<String> used = new HashSet<>();
+            JSONArray ordered = new JSONArray();
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject in = rows.getJSONObject(i);
+                validateExercise(in);
+                batch.exercises++;
+                JSONArray exercises = target.getJSONArray("exercises");
+                int index = findImportMatch(exercises, in, used, protect);
+                JSONObject dest;
+                if (protect) {
+                    if (index >= 0) {
+                        dest = exercises.getJSONObject(index);
+                    } else {
+                        if (!includeActual || !hasActual(in)) continue;
+                        // An Excel-only record belongs in history without adding a planned action.
+                        dest = newExercise(in).put("archived", true);
+                        exercises.put(dest);
+                    }
+                } else if (index < 0) {
+                    dest = newExercise(in);
+                    exercises.put(dest);
+                } else {
+                    edit(target, index, in);
+                    dest = target.getJSONArray("exercises").getJSONObject(index);
+                }
+                used.add(dest.getString("id"));
+                ordered.put(dest);
+                if (includeActual) fillActual(dest, in, batch);
+            }
+            if (replace && !protect) {
+                JSONArray previous = target.getJSONArray("exercises");
+                for (int i = 0; i < previous.length(); i++) {
+                    JSONObject exercise = previous.getJSONObject(i);
+                    if (exercise.optBoolean("archived")) ordered.put(exercise);
+                }
+                target.put("exercises", ordered);
+            }
+            boolean changed = before == null || !before.toString().equals(target.toString());
+            if (before == null) batch.added++;
+            else if (changed || !replace) batch.updated++;
+            else batch.unchanged++;
+            if (changed || !replace) batch.sessions.add(target);
         }
         return batch;
+    }
+
+    private static int findImportMatch(JSONArray exercises, JSONObject in, Set<String> used, boolean protect)
+            throws JSONException {
+        String sourceId = s(in, "sourceExerciseId");
+        int activeMatch = -1, historicalMatch = -1;
+        for (int i = 0; i < exercises.length(); i++) {
+            JSONObject candidate = exercises.getJSONObject(i);
+            String id = candidate.getString("id");
+            boolean archived = candidate.optBoolean("archived");
+            if (used.contains(id) || (archived && !protect)) continue;
+            boolean sameName = s(candidate, "name").equals(s(in, "name"));
+            if (protect && (!sameName || !s(candidate, "unit").equals(s(in, "unit")))) continue;
+            if (!sourceId.isEmpty() && (sourceId.equals(id) || sourceId.equals(s(candidate, "sourceExerciseId")))) return i;
+            if (!sameName) continue;
+            if (!archived && activeMatch < 0) activeMatch = i;
+            if (archived && historicalMatch < 0) historicalMatch = i;
+        }
+        return activeMatch >= 0 ? activeMatch : historicalMatch;
+    }
+
+    private static void fillActual(JSONObject dest, JSONObject in, ImportBatch batch) throws JSONException {
+        JSONArray source = in.optJSONArray("actual"), actual = dest.getJSONArray("actual");
+        if (source == null) return;
+        for (int i = 0; i < source.length(); i++) {
+            JSONObject from = source.getJSONObject(i);
+            if (!recorded(from)) continue;
+            while (actual.length() <= i) actual.put(blankSet());
+            JSONObject to = actual.getJSONObject(i);
+            for (String field : new String[]{"weight", "quantity", "rir"}) {
+                String value = s(from, field), local = s(to, field);
+                if (value.isEmpty()) continue;
+                if (local.isEmpty()) {
+                    to.put(field, value);
+                    batch.filled++;
+                } else if (!local.equals(value)) {
+                    batch.conflicts++;
+                }
+            }
+            if (!s(to, "quantity").isEmpty() && from.optBoolean("done")) to.put("done", true);
+        }
     }
 }

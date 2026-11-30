@@ -36,10 +36,102 @@ public final class PlannerUi {
     void preview(PlanXlsx.Table table){
         if(!table.errors.isEmpty()){StringBuilder msg=new StringBuilder("整张表暂未导入，请修正后重试。\n\n");for(int i=0;i<Math.min(12,table.errors.size());i++)msg.append(table.errors.get(i)).append('\n');new AlertDialog.Builder(a).setTitle("表格有"+table.errors.size()+"处格式问题").setMessage(msg.toString()).setPositiveButton("知道了",null).show();return;}
         if(table.sessions.isEmpty()){a.toast("这张表没有可导入的训练动作");return;}
-        LinearLayout b=a.dialogBody();a.add(b,a.text(table.name,17,MainActivity.INK,true));a.gap(b,10);CheckBox actual=new CheckBox(a);actual.setText("同时导入表内已填写记录（只补空白）");actual.setChecked(true);actual.setTextSize(13);a.add(b,actual);a.gap(b,10);TextView stats=a.text("",14,MainActivity.GREEN,true);a.add(b,stats);a.gap(b,10);a.add(b,a.text("同日期、同名训练会合并。已有动作不会因表中缺少而被删除；已有非空记录不会被Excel覆盖。确认导入前会自动保留完整备份。",12,MainActivity.MUTED,false));a.gap(b,16);
-        for(int i=0;i<Math.min(6,table.sessions.size());i++){JSONObject x=table.sessions.get(i);a.add(b,a.text(s(x,"date")+"  "+s(x,"name"),14,MainActivity.INK,true));JSONArray es=x.optJSONArray("exercises");for(int j=0;j<Math.min(6,es.length());j++){JSONObject e=es.optJSONObject(j);a.add(b,a.text("  "+s(e,"name")+"  "+e.optInt("sets")+"组 × "+e.optInt("low")+"–"+e.optInt("high")+s(e,"unit"),12,MainActivity.MUTED,false));}a.gap(b,10);}if(table.sessions.size()>6)a.add(b,a.text("其余"+(table.sessions.size()-6)+"次训练也将一并导入。",12,MainActivity.MUTED,false));
-        Runnable update=()->{try{PlanOps.ImportBatch batch=PlanOps.prepare(a.store,table.sessions,actual.isChecked());stats.setText(batch.added+"次新增 · "+batch.updated+"次合并 · "+batch.exercises+"个动作\n补入"+batch.filled+"个记录字段 · 保留"+batch.conflicts+"个本机不同值");}catch(Exception ex){stats.setText(ex.getMessage());}};actual.setOnCheckedChangeListener((v,checked)->update.run());update.run();ScrollView sc=new ScrollView(a);sc.addView(b);
-        AlertDialog dialog=new AlertDialog.Builder(a).setTitle("确认导入预览").setView(sc).setNegativeButton("取消",null).setPositiveButton("确认导入",null).create();dialog.setOnShowListener(v->dialog.getButton(-1).setOnClickListener(button->{try{PlanOps.ImportBatch batch=PlanOps.prepare(a.store,table.sessions,actual.isChecked());a.store.savePlans(batch.sessions,true);dialog.dismiss();a.page="计划";a.currentId=-1;a.planWeek=table.sessions.get(0).optInt("week",1);a.build();a.toast("导入完成，已有记录已保留");}catch(Exception ex){a.error(ex);}}));dialog.show();
+        try {
+            showImportPreview(table);
+        } catch (Exception ex) {
+            a.error(ex);
+        }
+    }
+
+    private void showImportPreview(PlanXlsx.Table table) throws Exception {
+        LinearLayout body = a.dialogBody();
+        a.add(body, a.text(table.name, 17, MainActivity.INK, true));
+        a.gap(body, 8);
+        CheckBox replace = importOption("替换这段日期的计划", true);
+        a.add(body, replace);
+        PlanImportRepeat repeat = new PlanImportRepeat(table.sessions, a.store.list("session"));
+        CheckBox repeatWeekly = importOption("每周重复到旧计划结束", repeat.available());
+        if (repeat.available()) {
+            repeatWeekly.setText("每周重复至 " + repeat.lastSunday());
+            a.add(body, repeatWeekly);
+        }
+        CheckBox actual = importOption("同时导入表内记录", table.records > 0);
+        if (table.records > 0) a.add(body, actual);
+        a.gap(body, 8);
+        TextView scope = a.text("", 13, MainActivity.INK, false);
+        a.add(body, scope);
+        a.gap(body, 8);
+        TextView stats = a.text("", 14, MainActivity.GREEN, true);
+        a.add(body, stats);
+        a.gap(body, 8);
+        a.add(body, a.text("写入前会自动备份。已有记录只补空白，原值保留。", 12, MainActivity.MUTED, false));
+        a.gap(body, 16);
+        for (int i = 0; i < Math.min(6, table.sessions.size()); i++) {
+            JSONObject x = table.sessions.get(i);
+            a.add(body, a.text(s(x, "date") + "  " + s(x, "name"), 14, MainActivity.INK, true));
+            JSONArray exercises = x.getJSONArray("exercises");
+            for (int j = 0; j < Math.min(6, exercises.length()); j++) {
+                JSONObject e = exercises.getJSONObject(j);
+                a.add(body, a.text("  " + s(e, "name") + "  " + e.optInt("sets") + "组 × "
+                        + e.optInt("low") + "–" + e.optInt("high") + s(e, "unit"), 12, MainActivity.MUTED, false));
+            }
+            a.gap(body, 10);
+        }
+        if (table.sessions.size() > 6) a.add(body, a.text("另有 " + (table.sessions.size() - 6)
+                + " 次训练。", 12, MainActivity.MUTED, false));
+        ScrollView sc = new ScrollView(a);
+        sc.addView(body);
+        AlertDialog dialog = new AlertDialog.Builder(a).setTitle("导入训练计划").setView(sc)
+                .setNegativeButton("取消", null).setPositiveButton("确认导入", null).create();
+        dialog.setOnShowListener(v -> {
+            Button confirm = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            Runnable update = () -> {
+                try {
+                    boolean replacing = replace.isChecked();
+                    repeatWeekly.setVisibility(replacing ? View.VISIBLE : View.GONE);
+                    List<JSONObject> incoming = replacing && repeatWeekly.isChecked() ? repeat.sessions() : table.sessions;
+                    PlanOps.ImportBatch batch = PlanOps.prepare(a.store, incoming, actual.isChecked(), replacing);
+                    scope.setText(replacing
+                            ? batch.firstDate + " 至 " + batch.endDate + " 按表排练。多出的旧训练移到归档，记录仍可查看。"
+                            : "仅合并同日期同名训练，保留其他训练和动作。");
+                    String details = "新增 " + batch.added + " 次 · 更新 " + batch.updated + " 次";
+                    if (replacing) details += " · 移出 " + batch.archived + " 次";
+                    if (batch.protectedSessions > 0) details += "\n" + batch.protectedSessions + " 次同名训练已开始或有记录，保留原安排。";
+                    if (actual.isChecked()) details += "\n补入 " + batch.filled + " 个记录字段 · 保留 " + batch.conflicts + " 个本机不同值";
+                    stats.setText(details);
+                    confirm.setEnabled(true);
+                } catch (Exception ex) {
+                    stats.setText(ex.getMessage());
+                    confirm.setEnabled(false);
+                }
+            };
+            replace.setOnCheckedChangeListener((button, checked) -> update.run());
+            repeatWeekly.setOnCheckedChangeListener((button, checked) -> update.run());
+            actual.setOnCheckedChangeListener((button, checked) -> update.run());
+            update.run();
+            confirm.setOnClickListener(button -> {
+                try {
+                    boolean replacing = replace.isChecked();
+                    List<JSONObject> incoming = replacing && repeatWeekly.isChecked() ? repeat.sessions() : table.sessions;
+                    PlanOps.ImportBatch result = a.store.importPlans(incoming, actual.isChecked(), replacing);
+                    dialog.dismiss();
+                    a.showImportedPlan(incoming);
+                    a.toast(!result.sessions.isEmpty() ? "计划已更新"
+                            : result.protectedSessions > 0 ? "已保留有记录的训练，未修改原安排" : "计划已是最新");
+                } catch (Exception ex) {
+                    a.error(ex);
+                }
+            });
+        });
+        dialog.show();
+    }
+
+    private CheckBox importOption(String label, boolean checked) {
+        CheckBox option = new CheckBox(a);
+        option.setText(label);
+        option.setTextSize(14);
+        option.setChecked(checked);
+        return option;
     }
     int nextId(){int id=1000;for(JSONObject x:a.store.list("session"))id=Math.max(id,x.optInt("id")+1);return id;}
     void archivedSessions() {

@@ -91,7 +91,7 @@ public final class PlanXlsx {
             }catch(Exception ex){t.errors.add("第"+r.getKey()+"行（"+name+"）："+(ex.getMessage()==null?"格式无效":ex.getMessage()));if(t.errors.size()>=50)break;}
         }
         t.sessions.addAll(grouped.values());LocalDate first=null;for(JSONObject session:t.sessions){LocalDate d=LocalDate.parse(Store.str(session,"date"));if(first==null||d.isBefore(first))first=d;}
-        if(first!=null)for(JSONObject session:t.sessions){if(session.optInt("week",0)<=0)session.put("week",(int)((LocalDate.parse(Store.str(session,"date")).toEpochDay()-first.toEpochDay())/7)+1);if(session.optInt("week")>52)t.errors.add("当前计划支持最多52周，请检查日期和周次："+Store.str(session,"date"));}
+        if(first!=null){LocalDate firstMonday=first.with(DayOfWeek.MONDAY);for(JSONObject session:t.sessions){if(session.optInt("week",0)<=0)session.put("week",(int)((LocalDate.parse(Store.str(session,"date")).with(DayOfWeek.MONDAY).toEpochDay()-firstMonday.toEpochDay())/7)+1);if(session.optInt("week")>52)t.errors.add("当前计划支持最多52周，请检查日期和周次："+Store.str(session,"date"));}}
         return t;
     }
     static String numericText(String value){return value.matches("-?\\d+\\.0+")?value.substring(0,value.indexOf('.')):value;}

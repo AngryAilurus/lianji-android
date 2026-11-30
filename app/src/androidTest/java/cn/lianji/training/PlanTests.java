@@ -17,6 +17,29 @@ final class PlanTests {
         return session.getJSONArray("exercises").getJSONObject(index);
     }
 
+    private void testRepeatSingleWeek() throws Exception {
+        JSONObject exercise = TestFixtures.exercise("example", "测试动作", 2, 6, 8, "次");
+        exercise.getJSONArray("actual").put(0, TestFixtures.set("12", "8", "2"));
+        JSONObject monday = TestFixtures.session(300, "2032-04-05", "测试训练一", exercise).put("week", 4);
+        monday.getJSONObject("swim").put("minutes", "20");
+        JSONObject thursday = TestFixtures.session(301, "2032-04-08", "测试训练二", exercise).put("week", 4);
+        JSONObject last = TestFixtures.session(350, "2032-04-20", "后续训练", exercise);
+        JSONObject archived = TestFixtures.session(351, "2032-05-14", "旧训练", exercise).put("archived", true);
+        List<JSONObject> input = Arrays.asList(thursday, monday);
+        PlanImportRepeat repeat = new PlanImportRepeat(input, Arrays.asList(last, archived));
+        check(repeat.available() && repeat.lastSunday().equals(LocalDate.of(2032, 4, 25)), "repeat through final active training week");
+        List<JSONObject> expanded = repeat.sessions();
+        JSONObject future = expanded.get(5);
+        check(expanded.size() == 6 && future.getString("date").equals("2032-04-19")
+            && future.getInt("week") == 6, "repeat advances weekdays and week numbers");
+        check(!PlanOps.hasActual(exerciseAt(future, 0)) && !future.getJSONObject("swim").has("minutes")
+            && !exerciseAt(future, 0).has("id") && PlanOps.hasActual(exerciseAt(monday, 0)),
+            "repeat carries only the plan, and retains records on original dates");
+        check(!new PlanImportRepeat(input, Collections.singletonList(archived)).available()
+            && !new PlanImportRepeat(Arrays.asList(monday, last), Collections.singletonList(archived)).available(),
+            "repeat is optional only for a single week followed by active scheduled training");
+    }
+
     private static List<String> activeExerciseNames(JSONObject session) throws JSONException {
         List<String> names = new ArrayList<>();
         JSONArray exercises = session.getJSONArray("exercises");
@@ -239,20 +262,84 @@ final class PlanTests {
         JSONObject monday = TestFixtures.session(2, "2032-12-27", "周一").put("week", 8);
         JSONObject archived = TestFixtures.session(3, "2032-12-29", "已移出").put("archived", true);
         JSONObject sunday = TestFixtures.session(4, "2033-01-02", "周日").put("week", 0);
-        JSONObject next = TestFixtures.session(5, "2033-01-03", "下周").put("week", 8);
+        JSONObject next = TestFixtures.session(5, "2033-01-03", "下周").put("week", 9);
         List<JSONObject> sessions = Arrays.asList(previous, monday, archived, sunday, next);
-        check(PlanOps.sessionsInWeek(sessions, LocalDate.parse("2033-01-01")).equals(Arrays.asList(monday, sunday)),
+        PlanWeeks schedule = new PlanWeeks(sessions);
+        LocalDate week8 = LocalDate.parse("2032-12-27");
+        LocalDate week9 = LocalDate.parse("2033-01-03");
+        check(schedule.byMonday.get(week8).equals(Arrays.asList(monday, sunday)),
             "a rest day selects the active Monday-to-Sunday sessions across a year boundary");
-        check(PlanOps.sessionsInWeek(sessions, LocalDate.parse("2033-01-03")).equals(Collections.singletonList(next)),
+        check(schedule.currentOrNext(LocalDate.parse("2033-01-01")).equals(week8),
+            "current week stays selected on rest days");
+        check(schedule.currentOrNext(LocalDate.parse("2033-01-03")).equals(week9),
             "the selected calendar week advances on Monday");
-        check(PlanOps.sessionsInWeek(sessions, LocalDate.parse("2033-01-10")).isEmpty(),
-            "a week without sessions stays empty");
+        check(schedule.currentOrNext(LocalDate.parse("2033-01-10")).equals(week9),
+            "dates after the final week fall back to the latest training week");
+        check(PlanWeeks.label(schedule.byMonday.get(week8)).equals("第8周")
+                && PlanWeeks.label(Collections.singletonList(sunday)).equals("未分周"),
+            "week tab labels show the numbered week without duplicating a separate current-week label");
     }
+
+    private void testPlanReplaceImport(Context ctx) throws Exception {
+        ctx.deleteDatabase("plan-replace-tests.db");
+        Store store = new Store(ctx, "plan-replace-tests.db");
+        try {
+            JSONObject oldMonEx = TestFixtures.exercise("old-mon", "旧周一动作", 2, 8, 10, "次");
+            JSONObject oldTueEx = TestFixtures.exercise("old-tue", "旧周二动作", 2, 8, 10, "次");
+            JSONObject oldFriEx = TestFixtures.exercise("old-fri", "旧周五动作", 2, 8, 10, "次");
+            JSONObject recordedMonEx = TestFixtures.exercise("rec-mon", "已记录周一", 1, 8, 10, "次");
+            recordedMonEx.getJSONArray("actual").put(0, TestFixtures.set("40", "8", "2"));
+            JSONObject recordedWedEx = TestFixtures.exercise("rec-wed", "已记录周三", 1, 8, 10, "次");
+            recordedWedEx.getJSONArray("actual").put(0, TestFixtures.set("30", "10", "2"));
+
+            JSONObject monUnrec = TestFixtures.session(10, "2032-05-03", "旧周一", oldMonEx).put("week", 3);
+            JSONObject tueOld = TestFixtures.session(11, "2032-05-04", "新训练一", oldTueEx).put("week", 3);
+            JSONObject friOld = TestFixtures.session(12, "2032-05-07", "旧周五", oldFriEx).put("week", 3);
+            JSONObject monRec = TestFixtures.session(13, "2032-05-10", "已完成周一", recordedMonEx).put("week", 4);
+            JSONObject wedRec = TestFixtures.session(14, "2032-05-12", "新训练二", recordedWedEx).put("week", 4);
+            store.savePlans(Arrays.asList(monUnrec, tueOld, friOld, monRec, wedRec), false);
+
+            JSONObject newTueEx = TestFixtures.exercise("new-tue", "新周二动作", 4, 6, 8, "次");
+            JSONObject tueNew = TestFixtures.session(0, "2032-05-04", "新训练一", newTueEx).put("week", 3);
+            JSONObject thuNew = TestFixtures.session(0, "2032-05-06", "新训练三", Store.cloneJson(newTueEx)).put("week", 3);
+            PlanOps.ImportBatch firstWeek = store.importPlans(Arrays.asList(tueNew, thuNew), false, true);
+            check(firstWeek.firstDate.equals("2032-05-03") && firstWeek.archived == 2
+                    && firstWeek.updated == 1 && firstWeek.added == 1,
+                "switching to a Tuesday-start week archives unrecorded Monday and dropped Friday");
+            check(store.get("session", "10").optBoolean("archived")
+                    && store.get("session", "12").optBoolean("archived"),
+                "unrecorded replaced sessions are archived");
+            check(store.get("session", "11").getJSONArray("exercises").getJSONObject(0)
+                    .getString("name").equals("新周二动作"),
+                "unrecorded matched session replaces its exercises");
+
+            JSONObject wedReplaceAttempt = TestFixtures.session(0, "2032-05-12", "新训练二", newTueEx).put("week", 4);
+            JSONObject thuNext = TestFixtures.session(0, "2032-05-13", "新训练四", Store.cloneJson(newTueEx)).put("week", 4);
+            PlanOps.ImportBatch secondWeek = store.importPlans(Arrays.asList(wedReplaceAttempt, thuNext), false, true);
+            check(!store.get("session", "13").optBoolean("archived") && secondWeek.protectedSessions == 1,
+                "recorded sessions earlier in the week or with matching names are preserved");
+            check(store.get("session", "14").getJSONArray("exercises").getJSONObject(0)
+                    .getString("name").equals("已记录周三"),
+                "protected session retains its original plan");
+
+            JSONObject midWeek = TestFixtures.session(0, "2032-05-06", "周四", Store.cloneJson(newTueEx)).put("week", 0);
+            JSONObject nextMonday = TestFixtures.session(0, "2032-05-10", "下周一", Store.cloneJson(newTueEx)).put("week", 0);
+            PlanXlsx.Table parsed = read(ctx, PlanXlsx.write(Arrays.asList(midWeek, nextMonday), false));
+            check(parsed.sessions.get(0).getInt("week") == 1 && parsed.sessions.get(1).getInt("week") == 2,
+                "fallback week numbers advance on Monday even when the first sheet starts mid-week");
+        } finally {
+            store.close();
+            ctx.deleteDatabase("plan-replace-tests.db");
+        }
+    }
+
     int run(Instrumentation runner)throws Exception{
         Context ctx=runner.getTargetContext();ctx.deleteDatabase("plan-tests.db");Store store=new Store(ctx,"plan-tests.db");try{
             testWorkoutTimes();
             testCalendarWeekSelection();
+            testPlanReplaceImport(ctx);
             testPlanEditorDraft();
+            testRepeatSingleWeek();
             testExerciseDragOrder();
             testPlanEditorFutureSync();
             testPlanEditorValidation();

@@ -46,13 +46,42 @@ public final class Store extends SQLiteOpenHelper {
     public void saveMetric(JSONObject metric) {
         try{metric.put("updatedAt",System.currentTimeMillis());put("metric",metric.getString("date"),metric);}catch(JSONException e){throw new IllegalStateException(e);}
     }
-    public void savePlans(List<JSONObject> sessions,boolean checkpoint)throws Exception{
-        SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
-            if(checkpoint)put("checkpoint","beforeExcelImport",export());
-            Set<Integer> ids=new HashSet<>();for(JSONObject session:sessions){int id=session.getInt("id");if(!ids.add(id))throw new Exception("训练编号重复，未写入任何计划");java.time.LocalDate.parse(session.getString("date"));JSONArray es=session.getJSONArray("exercises");if(es.length()>200)throw new Exception("每次训练最多200个动作");
-                JSONObject old=get("session",String.valueOf(id));session.put("updatedAt",Math.max(System.currentTimeMillis(),old==null?0:old.optLong("updatedAt",0)+1));put("session",String.valueOf(id),session);
-            }db.setTransactionSuccessful();
-        }finally{db.endTransaction();}
+    public void savePlans(List<JSONObject> sessions, boolean checkpoint) throws Exception {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            writePlanBatch(sessions, checkpoint);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    PlanOps.ImportBatch importPlans(List<JSONObject> incoming, boolean includeActual, boolean replace) throws Exception {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            PlanOps.ImportBatch batch = PlanOps.prepare(this, incoming, includeActual, replace);
+            if (!batch.sessions.isEmpty()) writePlanBatch(batch.sessions, true);
+            db.setTransactionSuccessful();
+            return batch;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    private void writePlanBatch(List<JSONObject> sessions, boolean checkpoint) throws Exception {
+        if (checkpoint) put("checkpoint", "beforeExcelImport", export());
+        Set<Integer> ids = new HashSet<>();
+        for (JSONObject session : sessions) {
+            int id = session.getInt("id");
+            if (!ids.add(id)) throw new Exception("训练编号重复，未写入任何计划");
+            LocalDate.parse(session.getString("date"));
+            if (session.getJSONArray("exercises").length() > 200) throw new Exception("每次训练最多200个动作");
+            JSONObject old = get("session", String.valueOf(id));
+            session.put("updatedAt", Math.max(System.currentTimeMillis(), old == null ? 0 : old.optLong("updatedAt") + 1));
+            put("session", String.valueOf(id), session);
+        }
     }
     public JSONObject export() throws JSONException {
         JSONObject out=new JSONObject().put("format","lianji-backup").put("version",1).put("exportedAt",System.currentTimeMillis());
