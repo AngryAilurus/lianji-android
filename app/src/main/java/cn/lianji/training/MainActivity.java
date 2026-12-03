@@ -5,6 +5,8 @@ import android.content.*;
 import android.content.res.ColorStateList;
 import android.graphics.*;
 import android.graphics.drawable.*;
+import android.media.AudioManager;
+import android.media.ToneGenerator;
 import android.net.Uri;
 import android.os.*;
 import android.text.*;
@@ -741,10 +743,33 @@ public class MainActivity extends Activity {
             }));
         }
         gap(b, 12);
-        dialog.setOnShowListener(d->{dialog.getButton(-1).setOnClickListener(v->{withRest[0]=false;save.run();});if(set.optBoolean("done"))dialog.getButton(-3).setOnClickListener(v->{try{persistSet(id,exerciseIndex,setIndex,s(set,"weight"),s(set,"quantity"),s(set,"rir"),false);dialog.dismiss();rerender();}catch(Exception ex){error(ex);}});});dialog.show();
+        dialog.setOnShowListener(d->{
+            Button primary = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            if (finishing && !set.optBoolean("done")) {
+                primary.setTextSize(18);
+                primary.setMinWidth(dp(160));
+                primary.setMinimumHeight(dp(60));
+                primary.getLayoutParams().height = dp(60);
+                primary.setBackgroundTintList(ColorStateList.valueOf(GREEN));
+                primary.setBackground(bg(GREEN, 14));
+                primary.setTextColor(WHITE);
+                primary.requestLayout();
+            }
+            primary.setOnClickListener(v->{withRest[0]=false;save.run();});if(set.optBoolean("done"))dialog.getButton(-3).setOnClickListener(v->{try{persistSet(id,exerciseIndex,setIndex,s(set,"weight"),s(set,"quantity"),s(set,"rir"),false);dialog.dismiss();rerender();}catch(Exception ex){error(ex);}});});dialog.show();
     }catch(Exception ex){error(ex);}}
     void showCompletion(JSONObject session){
         if(isFinishing()||isDestroyed())return;if(completionDialog!=null)completionDialog.dismiss();
+        Vibrator vibrator = getSystemService(Vibrator.class);
+        if (vibrator != null && vibrator.hasVibrator()) {
+            vibrator.vibrate(VibrationEffect.createOneShot(180, VibrationEffect.DEFAULT_AMPLITUDE));
+        }
+        try {
+            ToneGenerator tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 65);
+            tone.startTone(ToneGenerator.TONE_PROP_ACK, 220);
+            new Handler(Looper.getMainLooper()).postDelayed(tone::release, 350);
+        } catch (RuntimeException unavailable) {
+            android.util.Log.w("Lianji", "Completion sound unavailable", unavailable);
+        }
         Dialog dialog=new Dialog(this);completionDialog=dialog;dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout panel=vertical();panel.setPadding(dp(24),dp(12),dp(24),dp(24));panel.setBackground(bg(WHITE,24));
         panel.addView(new CompletionView(this),new LinearLayout.LayoutParams(-1,dp(190)));
